@@ -46,12 +46,18 @@ class Rec:
         print(f'Adjusted distances probe-sample {distances_prb}')
         print(f'Sums adjusted {distances+distances_prb}')
         print(f'Voxelsize for reconstruction {voxelsize}')
+        print(f'Magnifications {norm_magnifications}')
 
         
         # initialize processing classes per gpu
         self.cl_prop = Propagation(self.n, self.nz, self.ndist, wavelength, voxelsize, distances)
         self.cl_prop_prb = Propagation(self.n, self.nz, self.ndist, wavelength, voxelsize, distances_prb)
-        self.cl_shift = Shift(self.n, self.nobj, self.nz, self.nzobj, 1.0 / norm_magnifications,self.obj_dtype)
+        self.cl_shift = Shift(self.n, self.nobj, self.nz, self.nzobj, self.obj_dtype)
+        # New Shift API takes the magnification as a per-theta array at call time
+        # (shape (ntheta,)). Project geometry has one mag value per distance, so we
+        # precompute a (ndist, ntheta) table and pass self.shift_mag[k] for distance k.
+        _m = cp.asarray(1.0 / norm_magnifications, dtype='float32')
+        self.shift_mag = cp.broadcast_to(_m[:, None], (self.ndist, self.ntheta)).copy()
         self.grads = {'proj':cp.empty([self.ntheta,self.nzobj,self.nobj],dtype='complex64'),
                             'prb':cp.empty([self.n,self.n],dtype='complex64'),
                             'pos':cp.empty([self.ntheta, self.ndist, 2],dtype='float32')
@@ -84,8 +90,14 @@ class Rec:
     def BH(self, data, ref, vars):
         # keep data and initial shifts in class
         self.data = np.sqrt(data)
-        self.ref = np.sqrt(ref)
-        self.pos_init = vars["pos"].copy()        
+        # Probe is 2D (no distance dim); the probe-fit term compares |D_0 prb| to
+        # the distance-0 flat. Stash on GPU as 2D so the [n,n] - [n,n] subtraction
+        # in min/gradient_prbfit/hessian_prbfit doesn't mix host/device or broadcast.
+        ref_np = np.sqrt(ref)
+        if ref_np.ndim == 3:
+            ref_np = ref_np[0]
+        self.ref = cp.asarray(ref_np)
+        self.pos_init = vars["pos"].copy()
 
         # refs to preallocated memory for gradients
         grads = self.grads
@@ -225,13 +237,14 @@ class Rec:
         grad_prb[:] += self.lam_prbfit / self.prb_size * self.cl_prop.DT((2 * (tmp - td)), 0)
 
     def gradient_reg(self, grad_proj, proj):
-        """Gradient with respect to the regularization term (laplace)
-        lam_reg ||Delta proj||_2^2"""
-        
+        """Gradient of lam_reg ||Delta proj||_2^2 is (2*lam_reg/N) * Delta^2 proj.
+        Delta is self-adjoint under reflect BCs, so Delta^T Delta = Delta * Delta —
+        applying laplacian twice is correct and includes the d^2_x d^2_y cross term
+        that the separable [1,-4,6,-4,1] stencil in laplacian_sq misses."""
+
         if self.lam_reg == 0:
             return
-        # process by chunk to save memory
-        gg = self.laplacian_sq(proj)
+        gg = self.laplacian(self.laplacian(proj))
         grad_proj[:] += 2 * self.lam_reg / self.proj_size * gg
         
     def hessian_prbfit(self, prb, dprb1, dprb2):
@@ -509,7 +522,7 @@ class Rec:
         x22 = cp.empty([len(x33), self.ndist, self.nz, self.n], dtype=self.obj_dtype)
         c = self.cl_shift.coeff(x32)
         for k in range(self.ndist):
-            x22[:, k] = self.cl_shift.curlySc(c, x33[:, k], k)
+            x22[:, k] = self.cl_shift.curlySc(c, x33[:, k], self.shift_mag[k])
 
         x21 = x31
         return [x21, x22]
@@ -528,12 +541,12 @@ class Rec:
             x22 = cp.zeros([len(x32), self.ndist, self.nz, self.n], dtype=self.obj_dtype)
             for k in range(self.ndist):
                 r = x33[:, k]
-                x22[:, k] = self.cl_shift.curlySc(c, r, k)
+                x22[:, k] = self.cl_shift.curlySc(c, r, self.shift_mag[k])
 
         for k in range(self.ndist):
             r = x33[:, k]
             Deltar = y33[:, k]
-            y22[:, k] = self.cl_shift.dcurlySc(c, r, k, c1, Deltar)
+            y22[:, k] = self.cl_shift.dcurlySc(c, r, self.shift_mag[k], c1, Deltar)
 
         x21 = x31
         y21 = y31
@@ -554,7 +567,7 @@ class Rec:
             r = x33[:, k]
             Deltar_y = y33[:, k]
             Deltar_z = z33[:, k]
-            y22[:, k] = self.cl_shift.d2curlySc(c, r, k, c1, Deltar_y, c2, Deltar_z)
+            y22[:, k] = self.cl_shift.d2curlySc(c, r, self.shift_mag[k], c1, Deltar_y, c2, Deltar_z)
 
         y21 = cp.zeros_like(y31)
         
@@ -574,12 +587,12 @@ class Rec:
         cy = self.cl_shift.coeff(y32)
         cz = self.cl_shift.coeff(z32)
         for k in range(self.ndist):
-            y22[:, k] = self.cl_shift.d2curlySc(c, x33[:, k], k, cy, y33[:, k], cz, z33[:, k])
+            y22[:, k] = self.cl_shift.d2curlySc(c, x33[:, k], self.shift_mag[k], cy, y33[:, k], cz, z33[:, k])
 
         if w32 is not None:
-            cy = self.cl_shift.coeff(w32)                
+            cy = self.cl_shift.coeff(w32)
             for k in range(self.ndist):
-                y22[:, k] += self.cl_shift.dcurlySc(c, x33[:, k], k, cy, w33[:, k])      
+                y22[:, k] += self.cl_shift.dcurlySc(c, x33[:, k], self.shift_mag[k], cy, w33[:, k])
 
         y21 = w31
         
@@ -599,7 +612,7 @@ class Rec:
         
         c = self.cl_shift.coeff(x32)
         for k in range(self.ndist):
-            Deltapsi, Deltar = self.cl_shift.dcurlySadjc(c, x33[:, k], k, y22[:, k])
+            Deltapsi, Deltar = self.cl_shift.dcurlySadjc(c, x33[:, k], self.shift_mag[k], y22[:, k])
             y32[:] += Deltapsi
             y33[:, k] = Deltar
         
@@ -640,9 +653,9 @@ class Rec:
         (prb, proj, pos) = (vars["prb"], vars["proj"], vars["pos"])
         
         mshow_complex(proj[0],self.voxelsize)
-        mshow_complex(proj[0,self.nzobj//2+64-192:self.nzobj//2+64+192,self.nzobj//2-324:self.nzobj//2-324+384],self.voxelsize)
-        mshow_polar(prb)
-        # mshow_pos(pos-self.pos_init)
+        # mshow_complex(proj[0,self.nzobj//4:3*self.nzobj//4,self.nzobj//4:3*self.nzobj//4],self.voxelsize)
+        # mshow_polar(prb)
+        mshow_pos(pos-self.pos_init)
     
     def check_approximation(self, vars, etas, top, bottom, alpha, i):
         """Check the minimization functional behaviour"""
